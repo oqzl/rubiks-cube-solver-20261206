@@ -11,8 +11,10 @@
 //      the role of the two-phase U/D axis (the algorithm is not symmetric in that choice),
 //      each both as drawn and as the inverse cube (a solution of the inverse, inverted back,
 //      solves the original). The shortest verified solution wins.
-//   3. One refinement round then re-searches the winning view with a node budget aimed
-//      strictly below the best length found so far.
+//   3. The two views that produced the shortest solutions are then re-searched with a
+//      four-times larger node budget. (Measured while tuning: widening to 48 views at a
+//      small budget gained nothing, and a strict sub-incumbent refinement pass after this
+//      deepening gained nothing either; the budget earns more deepening the best views.)
 //
 // Everything is deterministic: budgets are node counts, view order is fixed, ties keep the
 // first solution found, and no clock, randomness or environment state influences the output.
@@ -133,7 +135,8 @@ const invertMoves = (moves) =>
 // ---------------------------------------------------------------- the search
 
 const STAGE1_NODES = 3_000_000; // per view
-const REFINE_NODES = 5_000_000; // per refinement round, winning view only
+const STAGE2_NODES = 12_000_000; // per deepened view
+const STAGE2_VIEWS = 2; // how many of the best stage-1 views get deepened
 const MAX_LENGTH = 22; // the baseline's cap; every scramble here solves well below it
 
 /** One representative rotation per choice of vertical axis: original U, R or F becomes U. */
@@ -150,31 +153,29 @@ function solveCube(orig, facelets) {
   }
 
   let best = null;
-  let bestView = null;
+  const viewBest = new Map();
   const consider = (view, moves) => {
     if (!moves) return;
     const back = view.back(moves);
     const check = orig.clone();
     check.apply(back);
     if (!check.isSolved()) return; // never trust a view transform blindly
-    if (!best || back.length < best.length) {
-      best = back;
-      bestView = view;
-    }
+    const prev = viewBest.get(view);
+    if (prev === undefined || back.length < prev) viewBest.set(view, back.length);
+    if (!best || back.length < best.length) best = back;
   };
 
   for (const view of views) {
     consider(view, solve(view.cube, { maxLength: MAX_LENGTH, nodes: STAGE1_NODES, first: false }).moves);
   }
 
-  // Refinement: aim strictly below the incumbent, on the view that produced it.
-  for (let round = 0; round < 2 && best && best.length > 17; round++) {
-    const before = best.length;
-    consider(
-      bestView,
-      solve(bestView.cube, { maxLength: before - 1, nodes: REFINE_NODES, first: false }).moves,
-    );
-    if (best.length === before) break;
+  // Deepening: re-search the views that produced the shortest solutions.
+  const ranked = views
+    .filter((v) => viewBest.has(v))
+    .sort((a, b) => viewBest.get(a) - viewBest.get(b))
+    .slice(0, STAGE2_VIEWS);
+  for (const view of ranked) {
+    consider(view, solve(view.cube, { maxLength: MAX_LENGTH, nodes: STAGE2_NODES, first: false }).moves);
   }
 
   if (!best) {
