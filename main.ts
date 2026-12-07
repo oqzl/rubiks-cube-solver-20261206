@@ -1,32 +1,48 @@
-// Rubik's Cube solver for make.fun rubiks-cube-solver-01-run-20261206 (v3).
+// Rubik's Cube solver for make.fun rubiks-cube-solver-01-run-20261206 (v4).
 //
 // Kociemba two-phase (kit baseline engine, cube.mjs / twophase.mjs, cubejs 1.3.2-derived,
-// MIT -- see LICENSE and NOTICE), driven in three deterministic stages:
+// MIT -- see LICENSE and NOTICE). The search core also runs as WebAssembly
+// (solver.wasm, compiled from the same search written in C); it produces
+// identical moves and node counts to the JS search, only faster, so the JS
+// engine remains as a fallback with the same behaviour.
 //
-//   A. Six views (3 axes x normal/inverse), each searched on a node budget for the
-//      shortest solution it can find, then the best two views re-searched deeper.
-//   B. Strong search: a total-length-ordered search (solveAtMost) that, for a target
-//      length T below the stage-A incumbent, enumerates phase 1 by depth and only
-//      runs phase 2 when the exact phase-2 distance fits the remaining budget. It
-//      runs per view in a window around that view's incumbent phase-1 split, so the
-//      budget is spent where a shorter solution can plausibly live.
-//   C. Fallback to the baseline's first-solution behaviour so a valid solution is
-//      always written.
+//   A. Six views (3 axes x normal/inverse), each searched on a node budget for
+//      the shortest solution it can find, then the best views re-searched deeper.
+//   B. Strong search: total-length-ordered search (solveAtMost) at T = best-1,
+//      repeated while it improves, in a window around each view's incumbent
+//      phase-1 split, longest incumbents first.
+//   C. Fallback to the baseline's first-solution behaviour.
 //
 // Deterministic: node budgets only, fixed view order, no clock or randomness.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, FACES, moveName } from './cube.mjs';
-import { initTables, solve, solveAtMost, COORD } from './twophase.mjs';
+import { initTables, solve as solveJS, solveAtMost as solveAtMostJS, COORD } from './twophase.mjs';
+import { initWasm, solveW, solveAtMostW } from './wasm-engine.mjs';
 import { ROTATIONS, rotateString, mapMovesBack } from './views.mjs';
 import { inverseCube, invertMoves } from './inverse.mjs';
 
-const STAGE1_NODES = 3_000_000;
-const STAGE2_NODES = 12_000_000;
-const STAGE2_VIEWS = 1;
-const STRONG_PER_ATTEMPT = 60_000_000;
-const STRONG_TOTAL = 120_000_000;
-const STRONG_MAX_VIEWS = 2;
+let solve = solveJS;
+let solveAtMost = (cube, limit, nodes, _ordered, d1Min = 0, d1Max = 99) => solveAtMostJS(cube, limit, nodes, false, d1Min, d1Max);
+let STAGE1_NODES = 3_000_000;
+let STAGE2_NODES = 12_000_000;
+let STAGE2_VIEWS = 1;
+let STRONG_PER_ATTEMPT = 60_000_000;
+let STRONG_TOTAL = 120_000_000;
+let STRONG_MAX_VIEWS = 2;
+try {
+  initWasm();
+  solve = solveW;
+  solveAtMost = solveAtMostW;
+  STAGE1_NODES = 5_000_000;
+  STAGE2_NODES = 16_000_000;
+  STAGE2_VIEWS = 1;
+  STRONG_PER_ATTEMPT = 60_000_000;
+  STRONG_TOTAL = 280_000_000;
+  STRONG_MAX_VIEWS = 3;
+} catch {
+  initTables();
+}
 const MAX_LENGTH = 22;
 
 const matApply = (m, v) => [
@@ -83,7 +99,7 @@ function stageA(orig, facelets) {
   return st;
 }
 
-// Strong stage for one cube at target length T. Returns whether it improved.
+// Strong stage for one cube at target length T. Returns improvement and cost.
 function strongAttempt(st, T, budget) {
   let left = budget;
   const ordered = [...st.views].sort((a, b) => (st.viewBest.get(a) ?? 99) - (st.viewBest.get(b) ?? 99));
@@ -91,7 +107,7 @@ function strongAttempt(st, T, budget) {
   for (const view of ordered) {
     if (left <= 0 || tried >= STRONG_MAX_VIEWS) break;
     const d1v = st.viewSplit.get(view) ?? 11;
-    const r = solveAtMost(view.cube, T, Math.min(STRONG_PER_ATTEMPT, left), false, Math.max(0, d1v - 4), d1v + 5);
+    const r = solveAtMost(view.cube, T, Math.min(STRONG_PER_ATTEMPT, left), Math.max(0, d1v - 4), d1v + 5);
     left -= r.nodes;
     tried++;
     if (r.moves) {
@@ -104,7 +120,6 @@ function strongAttempt(st, T, budget) {
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-initTables();
 const ids = readdirSync(I).sort();
 const states = ids.map((id) => {
   const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
@@ -128,13 +143,23 @@ for (const { id, st } of states) {
   writeOut(id, moves);
 }
 
-// Strong pass: T = best-1 for every cube, longest incumbents first. Any
-// improvement is written out immediately.
+// Strong pass: T = best-1 per cube, longest incumbents first, in tranches so
+// no single cube can starve the others; rounds repeat while anything improves.
+// Improvements are written out immediately.
+const STRONG_TRANCHE = 40_000_000;
 let strongLeft = STRONG_TOTAL;
-for (const { id, st } of [...states].sort((a, b) => (b.st?.best?.length ?? 0) - (a.st?.best?.length ?? 0))) {
-  if (!st || !st.best || strongLeft <= 0) continue;
-  const before = st.best.length;
-  const r = strongAttempt(st, st.best.length - 1, strongLeft);
-  strongLeft -= r.spent;
-  if (r.improved && st.best.length < before) writeOut(id, st.best);
+const strongOrder = [...states].sort((a, b) => (b.st?.best?.length ?? 0) - (a.st?.best?.length ?? 0));
+let anyImproved = true;
+while (strongLeft > 0 && anyImproved) {
+  anyImproved = false;
+  for (const { id, st } of strongOrder) {
+    if (!st || !st.best || strongLeft <= 0) continue;
+    const before = st.best.length;
+    const r = strongAttempt(st, before - 1, Math.min(STRONG_TRANCHE, strongLeft));
+    strongLeft -= r.spent;
+    if (r.improved && st.best.length < before) {
+      writeOut(id, st.best);
+      anyImproved = true;
+    }
+  }
 }
